@@ -20,7 +20,9 @@ import {
   DEFAULT_SCRAPE_TIMEOUT_MS,
   DEFAULT_SEARCH_TIMEOUT_MS,
   FirecrawlClient,
+  hasSearchResultsShape,
   normalizeSearchResults,
+  NormalizedSearchResult,
 } from "./firecrawl.js";
 
 // Configuration
@@ -32,6 +34,12 @@ const FIRECRAWL_API_URL = (
 
 const FIRECRAWL_API_KEY = process.env.FIRECRAWL_API_KEY || "";
 const MAX_SEARCH_RESULT = parseInt(process.env.MAX_SEARCH_RESULT || "5", 10);
+const MAX_DISCOVERY_RESULTS = 20;
+const MAX_DISCOVERY_BYTES = 64 << 10;
+const MAX_DISCOVERY_QUERY_BYTES = 4 << 10;
+const EMPTY_DISCOVERY_WARNING = "No results. The search engines behind Firecrawl may be rate-limited; retry later or scrape a known URL with scrape_url.";
+const PARTIAL_DISCOVERY_WARNING = "Some search results may be missing due to an upstream error.";
+const discoveryLimit = (count: number) => Math.min(MAX_DISCOVERY_RESULTS, Math.max(1, Math.trunc(count) || 5));
 
 const positiveInt = (value: string | undefined, fallback: number): number => {
   const parsed = parseInt(value || "", 10);
@@ -46,8 +54,6 @@ const CANDIDATE_BASE_URLS = [
   "http://10.0.1.60:8080",
 ].filter((url, idx, arr): url is string => Boolean(url) && arr.indexOf(url) === idx);
 
-// Firecrawl search scrapes every result, which takes 20-40 s on a cold start,
-// and heavy pages need up to a minute: the old 35 s timeout cut both.
 const firecrawl = new FirecrawlClient({
   baseUrls: CANDIDATE_BASE_URLS,
   apiKey: FIRECRAWL_API_KEY,
@@ -120,7 +126,7 @@ async function executeFirecrawlSearch(params: {
   excludeDomains?: string[];
   includeDomains?: string[];
   excludeTerms?: string[];
-}) {
+}, discoveryOnly = false) {
   // Pre-validate search inputs against SSRF attacks
   await validateSearchInputs(params);
 
@@ -135,12 +141,65 @@ async function executeFirecrawlSearch(params: {
     effectiveQuery += " " + params.excludeTerms.map((t) => `-"${t}"`).join(" ");
   }
 
+  const query = effectiveQuery.trim();
+  const limit = params.numResults ?? MAX_SEARCH_RESULT;
+  if (discoveryOnly && (!query || Buffer.byteLength(query) > MAX_DISCOVERY_QUERY_BYTES)) {
+    throw new Error("invalid search query size");
+  }
   return firecrawl.search({
-    query: effectiveQuery.trim(),
-    limit: params.numResults ?? MAX_SEARCH_RESULT,
+    query,
+    limit: discoveryOnly ? discoveryLimit(limit) : limit,
     language: params.language,
     region: params.region,
+    discoveryOnly,
   });
+}
+
+function searchFailure(reason: string) {
+  console.warn(`[WebSearch-MCP] discovery failed: ${reason}`);
+  return { content: [{ type: "text" as const, text: `Firecrawl Search Error: ${reason}` }], isError: true };
+}
+
+function boundedText(value: unknown, maxBytes: number): string {
+  if (typeof value !== "string") return "";
+  let out = "";
+  let bytes = 0;
+  for (const c of value.trim()) {
+    bytes += Buffer.byteLength(c);
+    if (bytes > maxBytes) break;
+    out += c;
+  }
+  return out.trimEnd();
+}
+
+async function discoveryText(query: string, items: NormalizedSearchResult[], count: number, partial: boolean): Promise<string | undefined> {
+  const results: NormalizedSearchResult[] = [];
+  const base = { query, results, ...(partial ? { warning: PARTIAL_DISCOVERY_WARNING } : {}) };
+  let bytes = Buffer.byteLength(JSON.stringify(base));
+  const limit = discoveryLimit(count);
+  let inspected = 0;
+  for (const item of items) {
+    if (results.length >= limit || inspected++ >= MAX_DISCOVERY_RESULTS * 2) break;
+    if (typeof item.url !== "string" || Buffer.byteLength(item.url) > 2_048 || !(await isSafePublicUrl(item.url))) continue;
+    const snippet = boundedText(item.snippet, 500);
+    const result = {
+      url: item.url,
+      title: boundedText(item.title, 300),
+      snippet,
+      text: snippet,
+      siteName: boundedText(item.siteName, 200),
+      byline: boundedText(item.byline, 200),
+    };
+    const added = Buffer.byteLength(JSON.stringify(result)) + (results.length ? 1 : 0);
+    if (bytes + added > MAX_DISCOVERY_BYTES) continue;
+    results.push(result);
+    bytes += added;
+  }
+  if (partial && results.length === 0) return;
+  const status = partial ? "partial" : results.length === 0 ? "inconclusive" : "ok";
+  const text = JSON.stringify(results.length ? base : { ...base, warning: EMPTY_DISCOVERY_WARNING });
+  console.error(`[WebSearch-MCP] discovery ${status}: results=${results.length} bytes=${Buffer.byteLength(text)}`);
+  return text;
 }
 
 function executeFirecrawlScrape(url: string, formats: string[] = ["markdown"]) {
@@ -194,89 +253,22 @@ function createMcpServer() {
     },
     async (params) => {
       try {
-        console.error(`[WebSearch-MCP] Performing Firecrawl web search for: ${params.query}`);
-
-        const responseData = await executeFirecrawlSearch(params);
-
-        const rawResults = normalizeSearchResults(responseData);
-
-        if (responseData.error && rawResults.length === 0) {
-          return {
-            content: [{ type: "text", text: `Search error: ${responseData.error}` }],
-            isError: true,
-          };
+        const responseData = await executeFirecrawlSearch(params, true);
+        const partial = responseData?.success === false || Boolean(responseData?.error);
+        if (!hasSearchResultsShape(responseData)) {
+          return searchFailure(partial ? "provider rejected search" : "invalid upstream response");
         }
-
-        // Security filter: Verify that NONE of the search result URLs point to private/internal networks
-        const safeResults = [];
-        for (const item of rawResults) {
-          if (item.url && (await isSafePublicUrl(item.url))) {
-            safeResults.push(item);
-          } else {
-            console.warn(
-              `[WebSearch-MCP] SSRF Filter: Dropped search result with internal or unsafe URL: ${item.url}`
-            );
-          }
-        }
-
-        if (rawResults.length === 0) {
-          // Make an empty answer diagnosable from the logs: which shape came back?
-          console.warn(
-            `[WebSearch-MCP] Firecrawl returned no results for "${params.query}" (response keys: ${Object.keys(responseData || {}).join(",") || "none"})`
-          );
-        }
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  query: params.query,
-                  results: safeResults,
-                  ...(safeResults.length === 0
-                    ? {
-                        warning:
-                          "No results. The search engines behind Firecrawl may be rate-limited; retry later or scrape a known URL with scrape_url.",
-                      }
-                    : {}),
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
+        const items = normalizeSearchResults(responseData, true);
+        const text = await discoveryText(params.query, items, params.numResults ?? MAX_SEARCH_RESULT, partial);
+        return text === undefined ? searchFailure("provider rejected search") : { content: [{ type: "text", text }] };
       } catch (error) {
-        console.error("[WebSearch-MCP] Error performing web search:", error);
-
-        if (error instanceof SecurityError) {
-          return {
-            content: [{ type: "text", text: `Security Error: ${error.message}` }],
-            isError: true,
-          };
-        }
-
+        if (error instanceof SecurityError) return searchFailure("destination blocked");
         if (axios.isAxiosError(error)) {
-          const errorMessage =
-            error.response?.data?.error ||
-            error.response?.data?.message ||
-            error.message;
-          return {
-            content: [{ type: "text", text: `Firecrawl Search Error: ${errorMessage}` }],
-            isError: true,
-          };
+          if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") return searchFailure("provider timeout");
+          if (error.response?.status === 429) return searchFailure("provider rate limited");
+          return searchFailure("provider unavailable");
         }
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : "Unknown error"}`,
-            },
-          ],
-          isError: true,
-        };
+        return searchFailure("search request failed");
       }
     }
   );

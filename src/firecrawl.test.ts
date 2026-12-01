@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { AddressInfo } from "node:net";
 import { after, describe, it } from "node:test";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { classifyError, FirecrawlClient, normalizeSearchResults } from "./firecrawl.js";
 
 const v1Item = { title: "T1", url: "https://example.com/1", description: "d1", markdown: "# one" };
@@ -189,4 +192,94 @@ describe("FirecrawlClient against a mock Firecrawl", () => {
     assert.equal(out.length, 1);
     assert.equal(client.workingBaseUrl, mock.url);
   });
+});
+
+async function connectSearch(t: { after: (fn: () => Promise<void>) => void }, url: string) {
+  const client = new Client({ name: "discovery-test", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(__dirname, "index.js")],
+    env: { MCP_TRANSPORT: "stdio", FIRECRAWL_API_URL: url },
+    stderr: "ignore",
+  });
+  t.after(() => client.close());
+  await client.connect(transport);
+  return async (query: string, numResults = 6) => {
+    const result = await client.callTool({ name: "web_search", arguments: { query, numResults } });
+    const content = result.content as { type: string; text: string }[];
+    assert.equal(content.length, 1);
+    assert.equal(content[0].type, "text");
+    return { text: content[0].text, isError: result.isError };
+  };
+}
+
+it("MCP discovers links without requesting a single Firecrawl scrape", async (t) => {
+  const mock = await startMock((_req, res) => json(res, 200, {
+    success: true, data: [{ url: "https://8.8.8.8/source", title: "Source", description: "Source snippet" }],
+  }));
+  t.after(mock.close);
+  const search = await connectSearch(t, mock.url);
+  const result = await search("test discovery");
+  assert.notEqual(result.isError, true);
+  assert.equal(JSON.parse(result.text).results[0].snippet, "Source snippet");
+  assert.deepEqual(mock.hits.map((hit) => hit.path), ["/v1/search"]);
+  assert.equal(mock.hits[0].body.scrapeOptions, undefined);
+});
+
+it("MCP preserves six bounded public results even when the upstream payload contains pages", async (t) => {
+  const mock = await startMock((_req, res) => json(res, 200, {
+    success: true,
+    data: [{ url: "http://127.0.0.1/private", description: "private" }, null, ...Array.from({ length: 9 }, (_, i) => ({
+      url: `https://8.8.8.8/source-${i}`,
+      title: "🙂".repeat(150),
+      description: `Snippet ${i} ${"á🙂\\\"".repeat(300)}`,
+      markdown: "DO NOT RETURN FULL PAGE ".repeat(11_000),
+    }))],
+  }));
+  t.after(mock.close);
+  const search = await connectSearch(t, mock.url);
+  const result = await search("test discovery");
+  assert.notEqual(result.isError, true);
+  assert.ok(Buffer.byteLength(result.text) < 65_536);
+  assert.doesNotMatch(result.text, /FULL PAGE|127\.0\.0\.1|\uFFFD/);
+  const { results } = JSON.parse(result.text);
+  assert.deepEqual(results.map((r: any) => r.url), Array.from({ length: 6 }, (_, i) => `https://8.8.8.8/source-${i}`));
+  for (const r of results) {
+    assert.ok(Buffer.byteLength(r.title) <= 300);
+    assert.ok(Buffer.byteLength(r.snippet) <= 500);
+    assert.ok(r.snippet.startsWith("Snippet "));
+    assert.equal(r.text, r.snippet);
+  }
+});
+
+it("MCP keeps ambiguous empty separate from explicit search failure and refuses private domains before upstream", async (t) => {
+  const privateMarker = "synthetic-secret-do-not-log";
+  const mock = await startMock((_req, res, hit) => {
+    if (hit.body.query === "empty") return json(res, 200, { success: true, data: [], warning: "No search results found" });
+    if (hit.body.query === "invalid") return json(res, 200, { success: true, data: { web: "malformed" } });
+    if (hit.body.query === "provider error") return json(res, 503, { error: privateMarker });
+    if (hit.body.query === "partial") return json(res, 200, {
+      error: privateMarker,
+      data: [{ url: "https://8.8.8.8/verified", description: "Usable source" }],
+    });
+    return json(res, 200, { success: false, data: [], error: privateMarker });
+  });
+  t.after(mock.close);
+  const search = await connectSearch(t, mock.url);
+  const empty = await search("empty");
+  assert.notEqual(empty.isError, true);
+  assert.deepEqual(JSON.parse(empty.text).results, []);
+  assert.equal(JSON.parse(empty.text).warning, "No results. The search engines behind Firecrawl may be rate-limited; retry later or scrape a known URL with scrape_url.");
+  for (const query of ["invalid", "provider error", "explicit failure"]) {
+    const failed = await search(query);
+    assert.equal(failed.isError, true, query);
+    assert.ok(!failed.text.includes(privateMarker), query);
+  }
+  const partial = await search("partial");
+  assert.notEqual(partial.isError, true);
+  assert.ok(!partial.text.includes(privateMarker));
+  assert.equal(JSON.parse(partial.text).results[0].snippet, "Usable source");
+  const blocked = await search("site:localhost");
+  assert.equal(blocked.isError, true);
+  assert.equal(mock.hits.length, 5);
 });
