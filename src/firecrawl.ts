@@ -75,29 +75,29 @@ const asArray = (value: unknown): FirecrawlSearchResult[] =>
  * `{data:{web:[...], news:[...]}}` (also `{web:[...]}` at the top level).
  * Web results come first, then news; images are skipped (no page text).
  */
-function collectItems(raw: unknown): FirecrawlSearchResult[] {
-  if (Array.isArray(raw)) return raw as FirecrawlSearchResult[];
+function resultLists(raw: unknown): FirecrawlSearchResult[][] {
+  if (Array.isArray(raw)) return [asArray(raw)];
   if (!raw || typeof raw !== "object") return [];
-  const r = raw as Record<string, any>;
+  const r = raw as Record<string, unknown>;
+  const nested = [r.data, r.results].flatMap((container) => {
+    if (Array.isArray(container)) return [container];
+    if (!container || typeof container !== "object") return [];
+    const o = container as Record<string, unknown>;
+    return [o.web, o.news, o.results];
+  });
+  return [...nested, r.web, r.news].filter(Array.isArray).map(asArray);
+}
 
-  const fromContainer = (c: unknown): FirecrawlSearchResult[] => {
-    if (Array.isArray(c)) return c as FirecrawlSearchResult[];
-    if (c && typeof c === "object") {
-      const o = c as Record<string, any>;
-      return [...asArray(o.web), ...asArray(o.news), ...asArray(o.results)];
-    }
-    return [];
-  };
+export function hasSearchResultsShape(raw: unknown): boolean {
+  return resultLists(raw).length > 0;
+}
 
-  const items = [
-    ...fromContainer(r.data),
-    ...fromContainer(r.results),
-    ...asArray(r.web),
-    ...asArray(r.news),
-  ];
+function collectItems(raw: unknown): FirecrawlSearchResult[] {
+  const items = resultLists(raw).flat();
 
   const seen = new Set<string>();
   return items.filter((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
     const key = item.url || item.metadata?.sourceURL || "";
     if (!key) return true;
     if (seen.has(key)) return false;
@@ -106,12 +106,12 @@ function collectItems(raw: unknown): FirecrawlSearchResult[] {
   });
 }
 
-export function normalizeSearchResults(rawResponse: FirecrawlSearchResponse): NormalizedSearchResult[] {
+export function normalizeSearchResults(rawResponse: FirecrawlSearchResponse, discoveryOnly = false): NormalizedSearchResult[] {
   return collectItems(rawResponse).map((item) => {
     const title = item.title || item.metadata?.title || "";
     const url = item.url || item.metadata?.sourceURL || "";
     const snippet = item.description || item.snippet || item.metadata?.description || item.excerpt || "";
-    const text = item.markdown || item.text || snippet;
+    const text = discoveryOnly ? snippet : item.markdown || item.text || snippet;
     const siteName = item.metadata?.siteName || item.siteName || "";
     const byline = item.metadata?.author || item.byline || "";
     return { title, snippet, text, url, siteName, byline };
@@ -174,17 +174,19 @@ export class FirecrawlClient {
   private async post<T>(
     kind: "search" | "scrape",
     body: unknown,
-    timeoutMs: number
+    timeoutMs: number,
+    discoveryOnly = false
   ): Promise<T> {
     const cachedEndpoint = kind === "search" ? this.searchEndpoint : this.scrapeEndpoint;
-    const headers = this.headers();
+    const opts = {
+      headers: this.headers(),
+      timeout: timeoutMs,
+      ...(discoveryOnly ? { maxContentLength: 4 << 20, maxRedirects: 0 } : {}),
+    };
 
     if (this.workingBaseUrl && cachedEndpoint) {
       try {
-        const response = await axios.post<T>(`${this.workingBaseUrl}${cachedEndpoint}`, body, {
-          headers,
-          timeout: timeoutMs,
-        });
+        const response = await axios.post<T>(`${this.workingBaseUrl}${cachedEndpoint}`, body, opts);
         if (response.data) return response.data;
       } catch (err: any) {
         const action = classifyError(err);
@@ -207,7 +209,7 @@ export class FirecrawlClient {
         const fullUrl = `${base}${endpoint}`;
         try {
           console.error(`Attempting Firecrawl ${kind} via ${fullUrl}`);
-          const response = await axios.post<T>(fullUrl, body, { headers, timeout: timeoutMs });
+          const response = await axios.post<T>(fullUrl, body, opts);
           if (response.status === 200 && response.data) {
             this.workingBaseUrl = base;
             if (kind === "search") this.searchEndpoint = endpoint;
@@ -230,7 +232,7 @@ export class FirecrawlClient {
     throw lastError || new Error(`Failed to connect to any Firecrawl ${kind} endpoint`);
   }
 
-  search(params: { query: string; limit: number; language?: string; region?: string }): Promise<FirecrawlSearchResponse> {
+  search(params: { query: string; limit: number; language?: string; region?: string; discoveryOnly?: boolean }): Promise<FirecrawlSearchResponse> {
     return this.post<FirecrawlSearchResponse>(
       "search",
       {
@@ -241,12 +243,12 @@ export class FirecrawlClient {
         // Firecrawl's own deadline stays a little below ours so that it answers
         // (with partial results) before axios gives up.
         timeout: Math.max(this.searchTimeoutMs - 5_000, 1_000),
-        scrapeOptions: {
-          formats: ["markdown"],
-          timeout: this.pageTimeoutMs,
-        },
+        ...(params.discoveryOnly ? {} : {
+          scrapeOptions: { formats: ["markdown"], timeout: this.pageTimeoutMs },
+        }),
       },
-      this.searchTimeoutMs
+      this.searchTimeoutMs,
+      params.discoveryOnly
     );
   }
 
